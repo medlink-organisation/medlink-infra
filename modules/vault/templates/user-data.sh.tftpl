@@ -1,0 +1,170 @@
+#!/bin/bash
+# Vault server for MedLink (Amazon Linux 2023), rendered by Terraform.
+# Runs on every first boot of an instance; safe when the data volume already
+# holds an initialised Vault (pause/resume, instance replacement).
+set -euo pipefail
+exec > >(tee -a /var/log/vault-setup.log) 2>&1
+
+REGION="${region}"
+KMS_KEY_ID="${kms_key_id}"
+PRIVATE_IP="${private_ip}"
+VOLUME_ID="${volume_id}"
+SSM_PREFIX="${ssm_prefix}"
+SNAPSHOT_BUCKET="${snapshot_bucket}"
+DATA_DIR=/opt/vault/data
+
+log() { echo "$(date -u +%FT%TZ) [vault-setup] $*"; }
+
+put_param() {
+  aws ssm put-parameter --region "$REGION" --name "$SSM_PREFIX/$1" \
+    --type SecureString --overwrite --value "$2" >/dev/null
+}
+
+# ---------------------------------------------------------------- packages
+log "installing Vault"
+dnf install -y -q dnf-plugins-core jq
+dnf config-manager --add-repo https://rpm.releases.hashicorp.com/AmazonLinux/hashicorp.repo
+dnf install -y -q vault
+
+# ---------------------------------------------------------------- data volume
+# Nitro instances expose EBS volumes as NVMe devices named after the volume ID.
+DEVICE="/dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_$(echo "$VOLUME_ID" | tr -d '-')"
+log "waiting for data volume $VOLUME_ID"
+for _ in $(seq 1 120); do
+  [ -e "$DEVICE" ] && break
+  sleep 5
+done
+[ -e "$DEVICE" ] || { log "data volume never attached"; exit 1; }
+
+if ! blkid "$DEVICE" >/dev/null 2>&1; then
+  log "formatting new data volume"
+  mkfs.xfs -q "$DEVICE"
+fi
+mkdir -p "$DATA_DIR"
+UUID="$(blkid -s UUID -o value "$DEVICE")"
+grep -q "$UUID" /etc/fstab || echo "UUID=$UUID $DATA_DIR xfs defaults,nofail 0 2" >> /etc/fstab
+mount -a
+chown -R vault:vault "$DATA_DIR"
+chmod 700 "$DATA_DIR"
+
+# ---------------------------------------------------------------- config
+# TLS is off: the API is only reachable from inside the VPC (security group).
+# Turn it on before storing real patient data.
+cat > /etc/vault.d/vault.hcl <<EOF
+ui            = true
+disable_mlock = true
+api_addr      = "http://$PRIVATE_IP:8200"
+cluster_addr  = "http://$PRIVATE_IP:8201"
+
+storage "raft" {
+  path    = "$DATA_DIR"
+  node_id = "medlink-vault-1"
+}
+
+listener "tcp" {
+  address         = "0.0.0.0:8200"
+  cluster_address = "0.0.0.0:8201"
+  tls_disable     = true
+}
+
+seal "awskms" {
+  region     = "$REGION"
+  kms_key_id = "$KMS_KEY_ID"
+}
+EOF
+chown vault:vault /etc/vault.d/vault.hcl
+chmod 640 /etc/vault.d/vault.hcl
+
+systemctl enable vault
+systemctl restart vault
+
+export VAULT_ADDR=http://127.0.0.1:8200
+
+vault_rc() { local rc=0; vault status >/dev/null 2>&1 || rc=$?; echo "$rc"; }
+
+log "waiting for Vault to answer"
+for _ in $(seq 1 60); do
+  # 0 = unsealed, 2 = sealed/uninitialised, 1 = not reachable yet
+  [ "$(vault_rc)" != "1" ] && break
+  sleep 2
+done
+
+INITIALISED="$( (vault status -format=json 2>/dev/null || true) | jq -r '.initialized')"
+
+if [ "$INITIALISED" != "true" ]; then
+  log "initialising Vault (KMS auto-unseal, recovery key stored in SSM)"
+  INIT_JSON="$(vault operator init -recovery-shares=1 -recovery-threshold=1 -format=json)"
+  ROOT_TOKEN="$(echo "$INIT_JSON" | jq -r '.root_token')"
+  put_param root-token "$ROOT_TOKEN"
+  put_param recovery-keys "$(echo "$INIT_JSON" | jq -c '.recovery_keys_b64')"
+
+  for _ in $(seq 1 60); do
+    [ "$(vault_rc)" = "0" ] && break
+    sleep 2
+  done
+
+  export VAULT_TOKEN="$ROOT_TOKEN"
+  vault auth tune -max-lease-ttl=8760h token/
+
+  # Token for the vault-bootstrap Job in the cluster (see the GitOps repo).
+  vault policy write medlink-bootstrap - <<'EOF'
+path "sys/mounts"          { capabilities = ["read"] }
+path "sys/mounts/secret"   { capabilities = ["create", "update", "read"] }
+path "sys/auth"            { capabilities = ["read", "sudo"] }
+path "sys/auth/approle"    { capabilities = ["create", "update", "read", "sudo"] }
+path "sys/policies/acl/*"  { capabilities = ["create", "update", "read"] }
+path "auth/approle/role/*" { capabilities = ["create", "update", "read"] }
+path "secret/data/*"       { capabilities = ["create", "update", "read"] }
+EOF
+  put_param bootstrap-token "$(vault token create -orphan -policy=medlink-bootstrap -ttl=8760h -field=token)"
+
+  # Token for the daily snapshot job below.
+  vault policy write raft-snapshot - <<'EOF'
+path "sys/storage/raft/snapshot" { capabilities = ["read"] }
+EOF
+  put_param snapshot-token "$(vault token create -orphan -policy=raft-snapshot -ttl=8760h -field=token)"
+  unset VAULT_TOKEN
+  log "Vault initialised; tokens stored under $SSM_PREFIX in SSM Parameter Store"
+else
+  log "Vault already initialised (existing data volume)"
+fi
+
+# ---------------------------------------------------------------- daily snapshot to S3
+cat > /usr/local/bin/vault-snapshot.sh <<EOF
+#!/bin/bash
+set -euo pipefail
+export VAULT_ADDR=http://127.0.0.1:8200
+export VAULT_TOKEN="\$(aws ssm get-parameter --region $REGION --name $SSM_PREFIX/snapshot-token --with-decryption --query Parameter.Value --output text)"
+FILE="/tmp/vault-\$(date -u +%Y%m%dT%H%M%SZ).snap"
+vault operator raft snapshot save "\$FILE"
+aws s3 cp --region $REGION "\$FILE" "s3://$SNAPSHOT_BUCKET/vault-snapshots/\$(basename "\$FILE")"
+rm -f "\$FILE"
+EOF
+chmod 750 /usr/local/bin/vault-snapshot.sh
+
+cat > /etc/systemd/system/vault-snapshot.service <<'EOF'
+[Unit]
+Description=Vault Raft snapshot to S3
+After=vault.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/vault-snapshot.sh
+EOF
+
+cat > /etc/systemd/system/vault-snapshot.timer <<'EOF'
+[Unit]
+Description=Daily Vault Raft snapshot
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+
+systemctl daemon-reload
+systemctl enable --now vault-snapshot.timer
+log "done"

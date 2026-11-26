@@ -1,0 +1,17 @@
+# Copy to terraform.tfvars (git-ignored) and adjust.
+
+aws_region   = "eu-west-1"
+project_name = "medlink"
+
+# Your public IP, e.g. from "curl -s ifconfig.me": restricts the EKS API and NodePorts.
+allowed_cidrs = ["0.0.0.0/0"]
+
+# false = pause (destroys EKS + Vault instance, keeps data). See README.
+cluster_enabled = true
+
+node_capacity_type = "SPOT"
+node_desired_size  = 2
+
+# Budget alerts by email (free).
+budget_email     = ""
+budget_limit_usd = 30
