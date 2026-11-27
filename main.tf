@@ -114,3 +114,14 @@ resource "aws_budgets_budget" "monthly" {
     subscriber_email_addresses = [var.budget_email]
   }
 }
+
+# Vault Kubernetes auth: Vault checks pod tokens by calling the EKS API
+# (TokenReview) through the cluster's private endpoint.
+resource "aws_vpc_security_group_ingress_rule" "vault_to_eks_api" {
+  security_group_id            = module.vpc.eks_cluster_sg_id
+  referenced_security_group_id = module.vault.security_group_id
+  from_port                    = 443
+  to_port                      = 443
+  ip_protocol                  = "tcp"
+  description                  = "Vault Kubernetes auth (TokenReview) to the EKS API"
+}
