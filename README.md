@@ -7,7 +7,7 @@ layout as `ticketing-infra` plus a Vault server:
   (2 × 8 GiB nodes, Amazon Linux 2023). It runs every MedLink workload through
   Argo CD and the `medlink-gitops` repo.
 - **Vault** on its own EC2 instance (t3.micro), with KMS auto-unseal and Raft data on
-  a separate EBS volume. It initialises itself on first boot and backs up to S3 daily.
+  a separate EBS volume, TLS 1.2+, Kubernetes authentication and daily S3 snapshots.
 - **VPC** with public and private subnets in 2 AZs and **no NAT gateway**.
 - **Pause switch** (`cluster_enabled = false`): shuts down everything that bills by the
   hour and keeps the data.
@@ -54,7 +54,7 @@ Cost choices made here, compared with `ticketing-infra`:
   extended support at **$0.60/h**, six times the price.
 - **Budget alerts.** Set `budget_email` to get emails at 50/80/100% of `budget_limit_usd`.
 
-## First run
+## Existing local development workflow
 
 Prerequisites: Terraform ≥ 1.5, AWS CLI v2 (logged in), kubectl, kubeseal.
 
@@ -63,27 +63,70 @@ cp terraform.tfvars.example terraform.tfvars   # set allowed_cidrs to your IP, b
 GITOPS_DIR=../medlink-gitops GITOPS_REPO_TOKEN=<read-only PAT> ./scripts/cluster-up.sh
 ```
 
-On first boot the Vault instance initialises itself and stores these in SSM
-Parameter Store (SecureString) under `/medlink/vault/`:
+Local application configuration is unchanged. AppRole is already disabled in
+production. The production migration must not run `cluster-up.sh` or initialize
+Vault. The user-data template only recovers an existing initialized Vault EBS volume;
+it deliberately refuses to format or initialize an empty volume.
 
-| Parameter | Use |
-|---|---|
-| `root-token` | admin; revoke it once everything works |
-| `recovery-keys` | recovery key (KMS does the unsealing) |
-| `bootstrap-token` | 1-year token for the `vault-bootstrap` Job in the cluster |
-| `snapshot-token` | used by the daily snapshot timer |
+## Production Vault reconciliation
 
-**One-time GitOps secrets.** Follow the medlink-gitops README, section "Prod cluster":
-1. Copy `bootstrap-token` into `VAULT_BOOTSTRAP_TOKEN`.
-2. Seal with `generated/sealed-secrets-cert.pem`.
-3. Commit `secrets/prod/*.sealed.yaml`.
+Terraform intentionally does not carry a Vault private key, administrator token,
+TokenReview JWT, or application secret. The original Terraform state is unavailable,
+so do not apply, import, destroy, or attempt to reconstruct ownership from this tree.
+The existing EC2 instance ignores user-data drift; changes below are manual and
+reviewed operations only.
 
-Terraform generates this certificate once, and `cluster-up.sh` installs the matching
-key before the controller starts. That way the sealed secrets stay valid across every
-pause and resume, and you never re-seal.
+### Persist the deployed TLS files
 
-Check that `values/prod/vault-bootstrap.yaml` → `externalVault.ip` equals
-`terraform output vault_private_ip` (default `10.0.0.10`).
+The active files remain `/etc/vault.d/tls/ca.crt`, `vault.crt`, and `vault.key`.
+On the EC2 instance, `scripts/install-vault-tls.sh` validates their chain, expiry,
+SANs, matching key, ownership, and modes before atomically copying them to
+`/opt/vault/data/.tls` on the mounted EBS volume. It never copies a CA private key,
+changes `vault.hcl`, replaces active files, or restarts Vault.
+
+Run it through an interactive SSM Session Manager shell:
+
+```sh
+sudo VAULT_TLS_DNS_NAMES="vault.internal.example" ./scripts/install-vault-tls.sh
+```
+
+`127.0.0.1` and the detected private IP are always required certificate IP SANs.
+Set `VAULT_PRIVATE_IP` only if automatic private-address detection is unsuitable.
+
+### Reconcile Kubernetes auth across the administration boundary
+
+`kubectl` remains on the local Ubuntu workstation and Vault CLI remains on EC2.
+The workflow does not expose Vault publicly and neither script prints the reviewer
+JWT or a Vault token.
+
+1. On the workstation, verify the production context and create a passphrase-encrypted
+   handoff from the existing `medlink/vault-auth`, `vault-auth-token`, and
+   `vault-auth-delegator` resources:
+
+   ```sh
+   EXPECTED_KUBE_CONTEXT=<reviewed-context> \
+     ./scripts/export-vault-kubernetes-auth-config.sh vault-kubernetes-auth.enc
+   ```
+
+2. Transfer only the encrypted file to EC2 through an approved encrypted file-transfer
+   channel associated with the SSM session. Send its one-time passphrase separately.
+   Do not place the plaintext bundle in shell history, SSM Run Command parameters,
+   Terraform, Git, logs, or a shared S3 location.
+3. In the EC2 SSM shell, authenticate Vault CLI interactively with a short-lived
+   administrative token, then run:
+
+   ```sh
+   ./scripts/configure-vault-kubernetes-auth.sh vault-kubernetes-auth.enc
+   ```
+
+4. Revoke the short-lived administrative token and securely remove the encrypted
+   handoff after verification.
+
+The EC2 script refuses to create or enable auth mounts and does not access Kubernetes.
+It keeps the default Vault policy so Spring Cloud Vault retains standard token
+self-lookup, renewal, and revocation capabilities. Microservice roles use 1-hour TTLs
+and 4-hour maximum TTLs; `vault-bootstrap` remains 10/15 minutes. All application KV
+policies remain exact and read-only. No secret values or legacy policies are changed.
 
 ## Daily use
 
@@ -123,8 +166,8 @@ sudo cat /var/log/vault-setup.log
 
 ## Things to know
 
-- Vault listens on plain HTTP inside the VPC: the security group only allows the
-  VPC CIDR. Enable TLS before storing real patient data.
+- Vault listens on HTTPS only, with TLS 1.2 as the minimum. Clients must trust the
+  persisted CA; certificate verification must never be disabled.
 - `allowed_cidrs` defaults to `0.0.0.0/0`. Set it to your IP to lock down the EKS API
   and the NodePorts.
 - Terraform state is local (git-ignored) and holds the Sealed Secrets private key.

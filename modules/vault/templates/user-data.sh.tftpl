@@ -1,7 +1,7 @@
 #!/bin/bash
 # Vault server for MedLink (Amazon Linux 2023), rendered by Terraform.
-# Runs on every first boot of an instance; safe when the data volume already
-# holds an initialised Vault (pause/resume, instance replacement).
+# This script never initializes Vault, creates credentials, or changes secrets.
+# Raft data and TLS material are expected on the persistent data volume.
 set -euo pipefail
 exec > >(tee -a /var/log/vault-setup.log) 2>&1
 
@@ -12,13 +12,10 @@ VOLUME_ID="${volume_id}"
 SSM_PREFIX="${ssm_prefix}"
 SNAPSHOT_BUCKET="${snapshot_bucket}"
 DATA_DIR=/opt/vault/data
+PERSISTENT_TLS_DIR=/opt/vault/data/.tls
+VAULT_TLS_DIR=/etc/vault.d/tls
 
 log() { echo "$(date -u +%FT%TZ) [vault-setup] $*"; }
-
-put_param() {
-  aws ssm put-parameter --region "$REGION" --name "$SSM_PREFIX/$1" \
-    --type SecureString --overwrite --value "$2" >/dev/null
-}
 
 # ---------------------------------------------------------------- packages
 log "installing Vault"
@@ -37,24 +34,54 @@ done
 [ -e "$DEVICE" ] || { log "data volume never attached"; exit 1; }
 
 if ! blkid "$DEVICE" >/dev/null 2>&1; then
-  log "formatting new data volume"
-  mkfs.xfs -q "$DEVICE"
+  log "refusing to format an unrecognized production Vault volume"
+  exit 1
 fi
 mkdir -p "$DATA_DIR"
 UUID="$(blkid -s UUID -o value "$DEVICE")"
 grep -q "$UUID" /etc/fstab || echo "UUID=$UUID $DATA_DIR xfs defaults,nofail 0 2" >> /etc/fstab
 mount -a
-chown -R vault:vault "$DATA_DIR"
+chown vault:vault "$DATA_DIR"
 chmod 700 "$DATA_DIR"
 
+# TLS material is provisioned separately and persists on the Vault EBS volume.
+# Never generate a key here: user-data is stored by EC2 and Terraform.
+mkdir -p "$PERSISTENT_TLS_DIR"
+chown root:vault "$PERSISTENT_TLS_DIR"
+chmod 750 "$PERSISTENT_TLS_DIR"
+mkdir -p "$VAULT_TLS_DIR"
+chown root:vault "$VAULT_TLS_DIR"
+chmod 750 "$VAULT_TLS_DIR"
+
+for tls_file in ca.crt vault.crt vault.key; do
+  [ -s "$PERSISTENT_TLS_DIR/$tls_file" ] || {
+    log "missing $PERSISTENT_TLS_DIR/$tls_file; provision TLS material before starting Vault"
+    exit 1
+  }
+done
+chown root:vault "$PERSISTENT_TLS_DIR/ca.crt" "$PERSISTENT_TLS_DIR/vault.crt" "$PERSISTENT_TLS_DIR/vault.key"
+chmod 644 "$PERSISTENT_TLS_DIR/ca.crt" "$PERSISTENT_TLS_DIR/vault.crt"
+chmod 640 "$PERSISTENT_TLS_DIR/vault.key"
+# The snapshot client uses this stable CA path. Only the public CA certificate
+# is copied to the root volume; the key remains solely on persistent EBS.
+install -o root -g vault -m 0644 "$PERSISTENT_TLS_DIR/ca.crt" "$VAULT_TLS_DIR/ca.crt"
+ln -sfn "$PERSISTENT_TLS_DIR/vault.crt" "$VAULT_TLS_DIR/vault.crt"
+ln -sfn "$PERSISTENT_TLS_DIR/vault.key" "$VAULT_TLS_DIR/vault.key"
+
 # ---------------------------------------------------------------- config
-# TLS is off: the API is only reachable from inside the VPC (security group).
-# Turn it on before storing real patient data.
-cat > /etc/vault.d/vault.hcl <<EOF
+VAULT_CONFIG=/etc/vault.d/vault.hcl
+CONFIG_CANDIDATE=$(mktemp /etc/vault.d/.vault.hcl.candidate.XXXXXXXX)
+CONFIG_BACKUP=""
+if [ -f "$VAULT_CONFIG" ]; then
+  CONFIG_BACKUP=$(mktemp /etc/vault.d/.vault.hcl.backup.XXXXXXXX)
+  cp --preserve=mode,ownership,timestamps "$VAULT_CONFIG" "$CONFIG_BACKUP"
+fi
+
+cat > "$CONFIG_CANDIDATE" <<EOF
 ui            = true
 disable_mlock = true
-api_addr      = "http://$PRIVATE_IP:8200"
-cluster_addr  = "http://$PRIVATE_IP:8201"
+api_addr      = "https://$PRIVATE_IP:8200"
+cluster_addr  = "https://$PRIVATE_IP:8201"
 
 storage "raft" {
   path    = "$DATA_DIR"
@@ -62,9 +89,13 @@ storage "raft" {
 }
 
 listener "tcp" {
-  address         = "0.0.0.0:8200"
-  cluster_address = "0.0.0.0:8201"
-  tls_disable     = true
+  address            = "0.0.0.0:8200"
+  cluster_address    = "0.0.0.0:8201"
+  tls_disable        = false
+  tls_min_version    = "tls12"
+  tls_cert_file      = "$VAULT_TLS_DIR/vault.crt"
+  tls_key_file       = "$VAULT_TLS_DIR/vault.key"
+  tls_client_ca_file = "$VAULT_TLS_DIR/ca.crt"
 }
 
 seal "awskms" {
@@ -72,84 +103,77 @@ seal "awskms" {
   kms_key_id = "$KMS_KEY_ID"
 }
 EOF
-chown vault:vault /etc/vault.d/vault.hcl
-chmod 640 /etc/vault.d/vault.hcl
+chown root:vault "$CONFIG_CANDIDATE"
+chmod 640 "$CONFIG_CANDIDATE"
+
+# Validate before changing the active listener configuration. If restart fails,
+# restore the previous configuration and restart it before returning failure.
+vault server -config="$CONFIG_CANDIDATE" -verify-only >/dev/null
+install -o root -g vault -m 0640 "$CONFIG_CANDIDATE" "$VAULT_CONFIG"
 
 systemctl enable vault
-systemctl restart vault
+if ! systemctl restart vault; then
+  log "Vault failed with the candidate configuration; rolling back"
+  if [ -n "$CONFIG_BACKUP" ]; then
+    install -o root -g vault -m 0640 "$CONFIG_BACKUP" "$VAULT_CONFIG"
+    systemctl restart vault || log "critical: Vault also failed after configuration rollback"
+  else
+    rm -f -- "$VAULT_CONFIG"
+  fi
+  exit 1
+fi
+rm -f -- "$CONFIG_CANDIDATE"
+[ -z "$CONFIG_BACKUP" ] || rm -f -- "$CONFIG_BACKUP"
 
-export VAULT_ADDR=http://127.0.0.1:8200
+export VAULT_ADDR=https://127.0.0.1:8200
+export VAULT_CACERT=/etc/vault.d/tls/ca.crt
 
-vault_rc() { local rc=0; vault status >/dev/null 2>&1 || rc=$?; echo "$rc"; }
-
-log "waiting for Vault to answer"
+log "waiting for the existing Vault to become unsealed"
 for _ in $(seq 1 60); do
-  # 0 = unsealed, 2 = sealed/uninitialised, 1 = not reachable yet
-  [ "$(vault_rc)" != "1" ] && break
+  vault status >/dev/null 2>&1 && break
+  rc=$?
+  [ "$rc" -eq 2 ] || true
   sleep 2
 done
-
-INITIALISED="$( (vault status -format=json 2>/dev/null || true) | jq -r '.initialized')"
-
-if [ "$INITIALISED" != "true" ]; then
-  log "initialising Vault (KMS auto-unseal, recovery key stored in SSM)"
-  INIT_JSON="$(vault operator init -recovery-shares=1 -recovery-threshold=1 -format=json)"
-  ROOT_TOKEN="$(echo "$INIT_JSON" | jq -r '.root_token')"
-  put_param root-token "$ROOT_TOKEN"
-  put_param recovery-keys "$(echo "$INIT_JSON" | jq -c '.recovery_keys_b64')"
-
-  for _ in $(seq 1 60); do
-    [ "$(vault_rc)" = "0" ] && break
-    sleep 2
-  done
-
-  export VAULT_TOKEN="$ROOT_TOKEN"
-  vault auth tune -max-lease-ttl=8760h token/
-
-  # Token for the vault-bootstrap Job in the cluster (see the GitOps repo).
-  vault policy write medlink-bootstrap - <<'EOF'
-path "sys/mounts"          { capabilities = ["read"] }
-path "sys/mounts/secret"   { capabilities = ["create", "update", "read"] }
-path "sys/auth"            { capabilities = ["read", "sudo"] }
-path "sys/auth/approle"    { capabilities = ["create", "update", "read", "sudo"] }
-path "sys/policies/acl/*"  { capabilities = ["create", "update", "read"] }
-path "auth/approle/role/*" { capabilities = ["create", "update", "read"] }
-path "secret/data/*"       { capabilities = ["create", "update", "read"] }
-EOF
-  put_param bootstrap-token "$(vault token create -orphan -policy=medlink-bootstrap -ttl=8760h -field=token)"
-
-  # Token for the daily snapshot job below.
-  vault policy write raft-snapshot - <<'EOF'
-path "sys/storage/raft/snapshot" { capabilities = ["read"] }
-EOF
-  put_param snapshot-token "$(vault token create -orphan -policy=raft-snapshot -ttl=8760h -field=token)"
-  unset VAULT_TOKEN
-  log "Vault initialised; tokens stored under $SSM_PREFIX in SSM Parameter Store"
-else
-  log "Vault already initialised (existing data volume)"
-fi
+vault status >/dev/null
 
 # ---------------------------------------------------------------- daily snapshot to S3
 cat > /usr/local/bin/vault-snapshot.sh <<EOF
 #!/bin/bash
 set -euo pipefail
-export VAULT_ADDR=http://127.0.0.1:8200
+umask 077
+export VAULT_ADDR=https://127.0.0.1:8200
+export VAULT_CACERT=/etc/vault.d/tls/ca.crt
 export VAULT_TOKEN="\$(aws ssm get-parameter --region $REGION --name $SSM_PREFIX/snapshot-token --with-decryption --query Parameter.Value --output text)"
-FILE="/tmp/vault-\$(date -u +%Y%m%dT%H%M%SZ).snap"
+SNAPSHOT_DIR="$DATA_DIR/.snapshots"
+mkdir -p "\$SNAPSHOT_DIR"
+chmod 700 "\$SNAPSHOT_DIR"
+FILE="\$(mktemp --tmpdir=\"\$SNAPSHOT_DIR\" vault-XXXXXXXX.snap)"
+cleanup() {
+  rm -f -- "\$FILE"
+  unset VAULT_TOKEN
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 vault operator raft snapshot save "\$FILE"
-aws s3 cp --region $REGION "\$FILE" "s3://$SNAPSHOT_BUCKET/vault-snapshots/\$(basename "\$FILE")"
-rm -f "\$FILE"
+aws s3 cp --only-show-errors --region $REGION "\$FILE" "s3://$SNAPSHOT_BUCKET/vault-snapshots/vault-\$(date -u +%Y%m%dT%H%M%SZ).snap"
 EOF
+chown root:root /usr/local/bin/vault-snapshot.sh
 chmod 750 /usr/local/bin/vault-snapshot.sh
 
 cat > /etc/systemd/system/vault-snapshot.service <<'EOF'
 [Unit]
 Description=Vault Raft snapshot to S3
 After=vault.service
+Requires=vault.service
 
 [Service]
 Type=oneshot
 ExecStart=/usr/local/bin/vault-snapshot.sh
+PrivateTmp=true
+NoNewPrivileges=true
 EOF
 
 cat > /etc/systemd/system/vault-snapshot.timer <<'EOF'

@@ -26,7 +26,7 @@ output "vault_instance_id" {
 }
 
 output "vault_ssm_prefix" {
-  description = "SSM Parameter Store prefix holding the Vault root token, recovery key and bootstrap token"
+  description = "SSM prefix containing legacy recovery material and the dedicated snapshot token; applications use Kubernetes auth"
   value       = module.vault.ssm_prefix
 }
 

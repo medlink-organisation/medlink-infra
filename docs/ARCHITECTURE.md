@@ -31,7 +31,7 @@ flowchart LR
       subgraph VPC["VPC 10.0.0.0/16"]
         subgraph PUB["Public subnets (2 AZs) — no NAT gateway"]
           Nodes["Spot node group<br/>2 × 8 GiB, AL2023<br/>Traefik, Argo CD, MedLink services"]
-          Vault["Vault EC2 t3.micro<br/>10.0.0.10:8200<br/>Raft on EBS data volume"]
+          Vault["Vault EC2 t3.micro<br/>HTTPS 10.0.0.10:8200<br/>Raft + TLS on EBS"]
         end
         PRIV["Private subnets<br/>(control-plane ENIs)"]
       end
@@ -41,9 +41,9 @@ flowchart LR
     end
 
     CP --- PRIV
-    Nodes -->|"vault-active Service<br/>→ EndpointSlice 10.0.0.10"| Vault
+    Nodes -->|"TLS + Kubernetes auth<br/>audience: vault"| Vault
     Vault --> KMS
-    Vault -->|"init output, tokens"| SSM
+    Vault -->|"read dedicated snapshot token"| SSM
     Vault -->|snapshots| S3B
     Nodes -->|"images"| Hub["Docker Hub"]
 ```
@@ -61,7 +61,7 @@ sequenceDiagram
     TF->>V: create instance, attach existing data volume
     V->>V: mount data, start Vault, KMS auto-unseal
     U->>K: install Sealed Secrets key, Argo CD, root app
-    K->>V: vault-bootstrap Job configures AppRoles
+    K->>V: exact ServiceAccounts authenticate through Kubernetes auth
     Note over U,V: work...
     U->>K: cluster-down.sh: delete apps + PVCs
     U->>TF: cluster_enabled=false
@@ -81,3 +81,24 @@ sequenceDiagram
 | Unused `eks_nodes` SG, NodePorts 30000–32767 open to all | rules on the cluster SG, only 30080/30443, `allowed_cidrs` | least exposure |
 | S3 artifacts bucket | S3 Vault snapshot bucket with lifecycle | has a use, near-zero cost |
 | — | Vault EC2 module, pause switch, budget alerts, stable Sealed Secrets key | requested + budget |
+
+## 5. Production Vault security boundary
+
+```mermaid
+flowchart LR
+    Pods["MedLink pods<br/>exact ServiceAccounts<br/>audience: vault"] -->|"HTTPS :8200"| Vault
+    Vault -->|"TokenReview"| API["EKS API"]
+    Reviewer["medlink/vault-auth<br/>vault-auth-delegator"] --> API
+    Vault -->|"KMS auto-unseal"| KMS["existing KMS key"]
+    Vault -->|"Raft + TLS key/CA<br/>/opt/vault/data"| EBS["existing persistent EBS"]
+    Timer["systemd snapshot timer<br/>dedicated Vault token"] -->|"read sys/storage/raft/snapshot"| Vault
+    Timer --> S3["existing snapshot bucket"]
+```
+
+Kubernetes auth is reconciled after infrastructure provisioning. This avoids a
+Terraform dependency cycle between EKS, Vault, and Kubernetes resources and keeps
+Vault credentials and reviewer tokens out of Terraform state.
+
+The local Ubuntu workstation reads the existing Kubernetes reviewer resources and
+produces a passphrase-encrypted handoff. The Vault CLI consumes that handoff only on
+EC2 through an SSM Session Manager administration session; Vault remains private.

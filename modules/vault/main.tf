@@ -80,10 +80,10 @@ resource "aws_iam_role_policy" "vault" {
         Resource = aws_kms_key.vault_unseal.arn
       },
       {
-        Sid      = "StoreInitOutput"
+        Sid      = "ReadSnapshotToken"
         Effect   = "Allow"
-        Action   = ["ssm:PutParameter", "ssm:GetParameter"]
-        Resource = "arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter${local.ssm_prefix}/*"
+        Action   = ["ssm:GetParameter"]
+        Resource = "arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter${local.ssm_prefix}/snapshot-token"
       },
       {
         Sid      = "Snapshots"
@@ -138,8 +138,10 @@ resource "aws_instance" "vault" {
     ssm_prefix      = local.ssm_prefix
     snapshot_bucket = var.snapshot_bucket_name
   })
-  # A changed script re-creates the instance; the data volume is kept.
-  user_data_replace_on_change = true
+  # Never replace the production Vault instance because this bootstrap template
+  # changed. Live configuration is reconciled explicitly through SSM; a future,
+  # explicitly-authorised instance recreation receives the current template.
+  user_data_replace_on_change = false
 
   metadata_options {
     http_endpoint = "enabled"
@@ -156,7 +158,7 @@ resource "aws_instance" "vault" {
 
   lifecycle {
     # A newer AMI must not re-create Vault on the next apply.
-    ignore_changes = [ami]
+    ignore_changes = [ami, user_data]
   }
 }
 
